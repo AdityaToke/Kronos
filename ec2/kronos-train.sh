@@ -1,16 +1,19 @@
 ﻿#!/usr/bin/env bash
 # ============================================================================
-# kronos-train.sh â€” PART 2: RETRAINING (run AFTER Part 1 fetch completes)
+# kronos-train.sh - PART 2: RETRAINING (run AFTER Part 1 fetch completes)
 # ============================================================================
-# This script runs the Kronos finetune on the data fetched by PART 1
+# Runs the Kronos finetune on the data fetched by PART 1
 # (ec2/kronos-ec2-setup.sh). It assumes:
 #   - ~/kronos/ exists with the venv + repo (created by Part 1)
 #   - ~/kronos/data_csv/ holds the per-day CSVs (DD-MM-YYYY.csv)
 #   - ~/kronos/.fetch_done marker exists (fetch finished)
 #
 # RUN THIS ON THE GPU BOX (g4dn.xlarge spot, T4 16GB):
-#   cd ~/Kronos
-#   bash ec2/kronos-train.sh
+#   1. Copy-paste this script onto the box (e.g. ~/kronos-train.sh)
+#   2. bash ~/kronos-train.sh
+#
+# (It operates on ~/kronos/ - the directory PART 1 created. You do NOT need
+#  to clone anything manually.)
 #
 # WHAT IT DOES:
 #   1. Verifies the environment (venv, repo, fetch marker, data present)
@@ -25,7 +28,7 @@
 # COST NOTE: this is the GPU-hungry part (hours on a T4). Run it on the spot
 # g4dn.xlarge, then copy the weights off and TERMINATE the instance.
 # ============================================================================
-set -euo pipefail
+set -uo pipefail
 
 WORK_DIR="${WORK_DIR:-$HOME/kronos}"
 
@@ -51,44 +54,6 @@ fi
 echo "    venv OK, repo OK, fetch marker OK, $CSV_COUNT day CSVs found"
 
 echo "==> [2/3] writing train script"
-
-# ---- train.py: shards -> corpus.csv -> finetune tokenizer + predictor ------
-# ============================================================================
-# train.py - the TRAINING stage. Runs under pm2 as `kronos-train`.
-#
-# PIPELINE (each stage marker-gated, so the whole thing is resumable):
-#   [waits for .fetch_done marker from fetch_data.py]
-#         |
-#         v
-#   1. MERGE  : corpus/shard_*.parquet -> finetune_csv/data/BN_1min_all.csv
-#               (the finetune pipeline reads ONE csv via pd.read_csv, so the
-#                shards are merged into a single file in the EXACT format it
-#                expects - see FORMAT NOTES below)
-#         |
-#         v
-#   2. CONFIG : writes finetune_csv/configs/config_bn_1min.yaml
-#               (our BankNifty finetune config - data path, epochs, batch
-#                size tuned for a single T4 16GB GPU)
-#         |
-#         v
-#   3. TRAIN  : python finetune_csv/train_sequential.py --config <yaml>
-#               (tokenizer finetune first, then predictor - the repo's own
-#                sequential pipeline; markers make re-runs skip completed
-#                stages)
-#
-# FORMAT NOTES (why the merge step exists - these MUST match the repo):
-#   - Column name is `timestamps` (WITH the s) - our fetch writes `timestamp`,
-#     so the merge renames it. A wrong name here = training crashes on the
-#     first batch with a KeyError.
-#   - Timestamp format "YYYY/MM/DD H:MM" (the repo's sample CSV style) -
-#     pd.to_datetime parses it fine and the dataset derives minute/hour/weekday
-#     features from it.
-#   - The dataset reads columns BY NAME (feature_list), so our o/h/l/c order
-#     is fine.
-#   - The dataset does its own chronological train/val split (90/10 by
-#     default) over the single merged file - so the merge MUST be strictly
-#     timestamp-sorted or the split leaks future data into the past.
-# ============================================================================
 cat > "$WORK_DIR/train.py" <<'PYEOF'
 #!/usr/bin/env python3
 """Waits for the fetch marker, merges corpus shards into the single CSV the
@@ -340,7 +305,7 @@ run_stage()
 log('TRAINING PIPELINE COMPLETE')
 PYEOF
 
-# ---- pm2: start the training job ------------------------------------------
+# ---- pm2: start the training job (auto-runs after fetch completes) --------
 cat > "$WORK_DIR/ecosystem-train.config.js" <<'JSEOF'
 module.exports = {
   apps: [
@@ -354,20 +319,22 @@ module.exports = {
 };
 JSEOF
 
-echo "==> [3/3] starting pm2 training job"
-mkdir -p "$WORK_DIR/logs"
-cd "$WORK_DIR"
 pm2 start ecosystem-train.config.js
 pm2 save
 
 cat <<EOF
 
 ==============================================================
- PART 2 STARTED - TRAINING RUNNING
-   watch:  pm2 logs kronos-train
-   (this takes HOURS on a T4 - look for epoch lines in the log)
+ ALL-IN-ONE SETUP COMPLETE
+   1. EDIT $WORK_DIR/.env  -> paste your DHAN_ACCESS_TOKEN
+   2. pm2 restart kronos-fetch
+   3. watch fetch:   pm2 logs kronos-fetch
+   4. when fetch logs "FETCH DONE", training STARTS AUTOMATICALLY
+      (kronos-train was waiting for the .fetch_done marker)
+   5. watch training: pm2 logs kronos-train
+      (takes HOURS on a T4 - look for epoch lines)
 
-   When done, finetuned weights land under:
+   Finetuned weights land under:
      $WORK_DIR/repo/finetune_csv/finetuned/BN_1min_finetune/
 
    THEN: copy the weights to your inference box / laptop and
