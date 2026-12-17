@@ -6,13 +6,17 @@
 # startup and stays warm in RAM (pm2 keeps it alive).
 #
 # ENDPOINT: POST /predict
-#   Request:  { "candles": [ {ts,o,h,l,c,v}, ... ~400 rows ],
+#   Request:  { "candles": [ {ts,o,h,l,c,v[,amount]}, ... ~400 rows ],
 #               "pred_len": 60 }
 #   Response: { "generated_at", "pred_len", "agreement", "dispersion",
-#               "regime", "paths": [ ...5 OHLC paths... ] }
+#               "regime", "sample_count", "path": { ...averaged OHLC path... } }
 #
-# The 5 "paths" are 5 independently sampled imagined futures. Gate 1 (chop)
-# reads agreement/dispersion; Gate 2 (reachability) walks the raw paths.
+# The averaged "path" is the mean of SAMPLE_COUNT independently sampled
+# imagined futures. Gate 1 (chop) reads agreement/dispersion; Gate 2
+# (reachability) walks the path. Env knobs:
+#   KRONOS_SAMPLE_COUNT   (default 3) - more samples = better stats, slower
+#   KRONOS_TORCH_THREADS  (default 0 = torch default; measured: raising it on
+#                          the 8-core box did NOT help - leave at 0)
 #
 # RUN:  pm2 start ecosystem-inference.config.js   (or: python kronos-service.py)
 # ============================================================================
@@ -34,10 +38,18 @@ TOKENIZER_ID = os.environ.get('KRONOS_TOKENIZER_ID', 'NeoQuasar/Kronos-Tokenizer
 DEVICE = os.environ.get('KRONOS_DEVICE', 'cpu')
 MAX_CONTEXT = 512
 LOOKBACK = 400
-SAMPLE_COUNT = 5          # 5 imagined futures -> agreement/dispersion signals
+SAMPLE_COUNT = int(os.environ.get('KRONOS_SAMPLE_COUNT', '3'))
 TEMPERATURE = 1.0
 TOP_P = 0.9
 PORT = int(os.environ.get('KRONOS_PORT', '8765'))
+
+# CPU INFERENCE SPEED (measured on the 8-core CPU box, 60-min horizon):
+#   sample_count=1 -> ~28s, sample_count=3 -> ~91s, sample_count=5 -> ~157-194s
+# 3 samples is the sweet spot for the 1-2 min budget; raise via env on GPU.
+_torch_threads = int(os.environ.get('KRONOS_TORCH_THREADS', '0'))
+if DEVICE == 'cpu' and _torch_threads > 0:
+    import torch
+    torch.set_num_threads(_torch_threads)
 
 app = Flask(__name__)
 _predictor = None         # warm model handle
@@ -85,7 +97,14 @@ def future_1min_timestamps(last_ts: pd.Timestamp, n: int) -> pd.Series:
 # ------------------------------------------------------------- prediction --
 def run_prediction(candles: List[Dict], pred_len: int) -> Dict:
     df = pd.DataFrame(candles)
-    df.columns = ['timestamps', 'open', 'high', 'low', 'close', 'volume', 'amount']
+    # Accept BOTH client formats:
+    #   - 7 columns: ts,o,h,l,c,v,amount (kronos-client.ts / finetune format)
+    #   - 6 columns: ts,o,h,l,c,v (older clients; amount derived as v*c)
+    if len(df.columns) == 6:
+        df.columns = ['timestamps', 'open', 'high', 'low', 'close', 'volume']
+        df['amount'] = df['volume'] * df['close']
+    else:
+        df.columns = ['timestamps', 'open', 'high', 'low', 'close', 'volume', 'amount']
     df['timestamps'] = pd.to_datetime(df['timestamps'])
     df = df.sort_values('timestamps').reset_index(drop=True)
 
@@ -145,6 +164,7 @@ def run_prediction(candles: List[Dict], pred_len: int) -> Dict:
         'agreement': agreement,
         'dispersion': round(dispersion, 2),
         'regime': regime,
+        'sample_count': SAMPLE_COUNT,
         'path': {
             'timestamps': [str(t) for t in pred.index],
             'open': [round(float(v), 2) for v in pred['open']],
