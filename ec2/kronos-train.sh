@@ -67,6 +67,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, 'repo')
 FT   = os.path.join(REPO, 'finetune_csv')          # finetune_csv/ in the repo
 MARKER_FETCH = os.path.join(HERE, '.fetch_done')
+MARKER_CORPUS = os.path.join(HERE, '.corpus_done')
 MARKER_MERGE = os.path.join(HERE, '.merge_done')
 MARKER_TOK   = os.path.join(HERE, '.tokenizer_done')
 MARKER_PRED  = os.path.join(HERE, '.predictor_done')
@@ -114,7 +115,7 @@ def build_corpus():
     DD-MM-YYYY name, not lexical order), rows sorted by timestamp inside each
     shard, and shard N+1 always starts after shard N ends - so the global
     stream is continuous and ordered."""
-    if os.path.exists(CORPUS_DONE):
+    if os.path.exists(MARKER_CORPUS):
         print('corpus already built - skip')
         return
     os.makedirs(CORPUS_DIR, exist_ok=True)
@@ -168,7 +169,7 @@ def build_corpus():
         mf.write(f'candles={total_rows}\n')
         mf.write(f'range={dated[0][0]:%d-%m-%Y}..{dated[-1][0]:%d-%m-%Y}\n')
         mf.write('order=chronological, shards are consecutive date blocks\n')
-    open(CORPUS_DONE, 'w').write('done')
+    open(MARKER_CORPUS, 'w').write('done')
     print(f'CORPUS DONE: {shard_no} shards, {total_rows} candles, '
           f'{dated[0][0]:%d-%m-%Y} .. {dated[-1][0]:%d-%m-%Y} '
           f'-> {CORPUS_DIR}')
@@ -196,7 +197,12 @@ def merge_shards():
 
     # FORMAT ALIGNMENT with finetune_csv (see FORMAT NOTES in the header):
     df = df.rename(columns={'timestamp': 'timestamps'})          # name fix
-    df['timestamps'] = pd.to_datetime(df['timestamps'])          # epoch -> dt
+    # Day CSVs store UTC epoch seconds (verified: 01-01-2026.csv decodes to
+    # 03:45..09:59 UTC = 09:15..15:29 IST). Convert with unit='s' AND shift
+    # +5:30 so the hour/minute/day/month time features that
+    # CustomKlineDataset derives match Indian market hours, not UTC.
+    df['timestamps'] = (pd.to_datetime(df['timestamps'], unit='s')
+                        + dt.timedelta(hours=5, minutes=30))
     # IST display format matching the repo's sample CSV style
     df['timestamps'] = df['timestamps'].dt.strftime('%Y/%m/%d %H:%M')
     df = df.sort_values('timestamps').reset_index(drop=True)     # strict order
@@ -319,7 +325,7 @@ module.exports = {
 };
 JSEOF
 
-pm2 start ecosystem-train.config.js
+pm2 start "$WORK_DIR/ecosystem-train.config.js"
 pm2 save
 
 cat <<EOF
