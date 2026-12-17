@@ -93,9 +93,38 @@ source venv/bin/activate
 pip install --upgrade pip
 
 echo "    [3a] torch (CUDA if GPU present, else CPU)"
+# GPU DETECTION - do NOT rely on nvidia-smi alone. On many EC2 deep-learning
+# AMIs the kernel driver is loaded but the nvidia-smi userspace binary is
+# missing (nvidia-utils pkg not installed), which made this check silently
+# fall back to CPU torch on a T4 box. Detect via PCI bus + kernel driver too.
+GPU_PRESENT=0
 if nvidia-smi >/dev/null 2>&1; then
+  GPU_PRESENT=1
+elif lspci 2>/dev/null | grep -qi 'nvidia.*\(3d controller\|vga\|processing accelerators\)'; then
+  GPU_PRESENT=1
+elif [ -f /proc/driver/nvidia/version ]; then
+  GPU_PRESENT=1
+fi
+
+if [ "$GPU_PRESENT" -eq 1 ]; then
   echo "    GPU detected -> installing CUDA torch"
-  pip install torch --index-url https://download.pytorch.org/whl/cu121
+  # CUDA WHEEL SELECTION - the old cu121 index has NO wheels for newer Pythons
+  # (e.g. Python 3.14): pip fails with 'No matching distribution found' and the
+  # script used to continue with whatever torch was already there (often CPU).
+  # Try newest CUDA indexes first; each supports different Python versions.
+  # cu128 was verified working with Python 3.14 + Tesla T4 (torch 2.11.0+cu128).
+  TORCH_OK=0
+  for CU_INDEX in cu128 cu126 cu121; do
+    echo "    trying torch from ${CU_INDEX} index..."
+    if pip install torch --index-url "https://download.pytorch.org/whl/${CU_INDEX}" 2>/dev/null; then
+      TORCH_OK=1
+      break
+    fi
+  done
+  if [ "$TORCH_OK" -eq 0 ]; then
+    echo "    WARN: no CUDA wheel matched this Python - falling back to CPU torch"
+    pip install torch --index-url https://download.pytorch.org/whl/cpu
+  fi
 else
   echo "    No GPU -> installing CPU torch (training will be slow)"
   pip install torch --index-url https://download.pytorch.org/whl/cpu
@@ -121,6 +150,26 @@ if ! python -c "import numpy, pandas, matplotlib, torch, einops, huggingface_hub
   exit 1
 fi
 echo "    deps OK"
+
+# [3d] VERIFY CUDA ACTUALLY WORKS - the failure this guards against: torch
+# installs fine but is the +cpu build, and training silently runs at ~1/18
+# speed on the T4. If a GPU was detected but torch cannot use it, that is a
+# FATAL misconfiguration (better to fail now than burn 90 CPU-hours).
+if [ "$GPU_PRESENT" -eq 1 ]; then
+  if python -c "import torch; exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
+    python -c "import torch; print(f'    CUDA OK: torch {torch.__version__} -> '
+              f'{torch.cuda.get_device_name(0)}')"
+  else
+    echo "FATAL: GPU hardware detected but torch.cuda.is_available() is False."
+    echo "       torch is probably the +cpu build. Fix manually:"
+    echo "         source $WORK_DIR/venv/bin/activate"
+    echo "         pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu128"
+    echo "       (try cu126/cu121 if cu128 has no wheel for this Python)"
+    exit 1
+  fi
+else
+  python -c "import torch; print(f'    torch {torch.__version__} (CPU build - training will be slow)')"
+fi
 
 echo "==> [4/6] .env  (EDIT THIS FILE and paste your real token)"
 cat > .env <<EOF
